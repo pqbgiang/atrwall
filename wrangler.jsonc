@@ -10,7 +10,7 @@
   "preview_urls": false,
   "observability": { "enabled": true },
   "vars": {
-    "ALLOWED_WORKFLOWS": "pqbgiang/atrwall/.github/workflows/prowler-scan.yml@refs/heads/main",
+    "ALLOWED_WORKFLOWS": "pqbgiang/atrwall/.github/workflows/prowler-scan.yml@refs/heads/main,pqbgiang/atrwall/.github/workflows/gitleaks-scan.yml@refs/heads/main",
     // Guard events hold IP addresses and user IDs, so keep them only as long as you need.
     "EVENT_RETENTION_DAYS": "30"
   },

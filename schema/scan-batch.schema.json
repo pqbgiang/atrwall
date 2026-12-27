@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/pqbgiang/atrwall/schema/scan-batch.schema.json",
+  "title": "atrwall/0 scan batch",
+  "description": "Body of POST /v1/scans/batch. Version 0 can still change.",
+  "type": "object",
+  "required": ["format", "tool", "provider", "account", "findings", "passed"],
+  "properties": {
+    "format": { "const": "atrwall/0" },
+    "tool": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,49}$", "description": "What found it, such as prowler" },
+    "provider": { "type": "string", "minLength": 1, "maxLength": 200, "description": "Where it was found, such as aws or github" },
+    "account": { "type": "string", "minLength": 1, "maxLength": 200, "description": "The account, project or repository" },
+    "findings": { "type": "array", "maxItems": 500, "items": { "$ref": "#/$defs/finding" } },
+    "passed": {
+      "type": "array", "maxItems": 10000, "items": { "$ref": "#/$defs/fingerprint" },
+      "description": "Checks that ran and passed. This is the only thing that marks a finding as fixed."
+    }
+  },
+  "$defs": {
+    "fingerprint": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+    "finding": {
+      "type": "object",
+      "required": ["fingerprint", "check_id", "title", "severity", "resource_uid"],
+      "properties": {
+        "fingerprint": { "$ref": "#/$defs/fingerprint" },
+        "check_id": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "severity": { "enum": ["critical", "high", "medium", "low", "informational"] },
+        "resource_uid": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "resource_type": { "type": "string", "maxLength": 2000 },
+        "service": { "type": "string", "maxLength": 2000 },
+        "region": { "type": "string", "maxLength": 2000 },
+        "detail": { "type": "string", "maxLength": 2000 },
+        "remediation": { "type": "string", "maxLength": 2000 },
+        "url": { "type": "string", "maxLength": 2000, "pattern": "^(https://.*)?$" },
+        "categories": { "type": "array", "maxItems": 50, "items": { "type": "string", "maxLength": 200 } },
+        "muted": { "type": "boolean" }
+      }
+    }
+  }
+}

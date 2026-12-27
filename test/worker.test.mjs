@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { after, before, beforeEach, test } from "node:test";
+import Ajv from "ajv/dist/2020.js";
 import { build } from "esbuild";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 
 const WORKFLOW = "me/repo/.github/workflows/scan.yml@refs/heads/main";
 const ISSUER = "https://issuer.test";
-const SCOPE = { provider: "aws", account: "123" };
+const SCOPE = { format: "atrwall/0", tool: "prowler", provider: "aws", account: "123" };
 const SHOP = "s".repeat(32);
 const BLOG = "b".repeat(32);
 const FP = (n) => String(n).padStart(32, "0");
@@ -107,7 +108,7 @@ test("an incomplete scan changes nothing to stale", async () => {
 test("another account is untouched, retries are safe, muted stays separate", async () => {
   await scan(1, [finding(1)]);
   const jwt = await token(2);
-  const other = { provider: "aws", account: "999" };
+  const other = { ...SCOPE, account: "999" };
   const body = { ...other, findings: [finding(7, { muted: true })], passed: [] };
   await post("/v1/scans/batch", body, jwt);
   await post("/v1/scans/batch", body, jwt);
@@ -125,6 +126,49 @@ test("rejects malformed findings and pages results by severity", async () => {
   assert.equal(page.findings[0].severity, "critical");
   assert.equal(page.next_offset, 1);
   assert.deepEqual(page.findings[0].categories, ["internet-exposed"]);
+});
+
+test("two tools on the same account do not touch each other's findings", async () => {
+  await scan(1, [finding(1)]);
+  const jwt = await token(2);
+  const gitleaks = { ...SCOPE, tool: "gitleaks" };
+  await post("/v1/scans/batch", { ...gitleaks, findings: [finding(1, { title: "leak" })], passed: [] }, jwt);
+  assert.equal((await (await post("/v1/scans/complete", { ...gitleaks, expected: 1 }, jwt)).json()).stale, 0);
+  assert.equal((await list("open")).length, 2);
+  const only = await (await get("/v1/findings?tool=gitleaks")).json();
+  assert.deepEqual(only.findings.map((f) => f.title), ["leak"]);
+  // A clean scan is valid, and closes nothing as fixed.
+  const next = await token(3);
+  assert.equal((await post("/v1/scans/batch", { ...gitleaks, findings: [], passed: [] }, next)).status, 200);
+  assert.equal((await (await post("/v1/scans/complete", { ...gitleaks, expected: 0 }, next)).json()).stale, 1);
+  assert.deepEqual((await list("open")).map((f) => f.tool), ["prowler"]);
+  assert.equal((await list("fixed")).length, 0);
+});
+
+test("the server accepts and refuses exactly what the published schema does", async () => {
+  const matches = new Ajv().compile(JSON.parse(readFileSync("schema/scan-batch.schema.json", "utf8")));
+  const jwt = await token(1);
+  const minimal = { fingerprint: FP(1), check_id: "c", title: "t", severity: "low", resource_uid: "r" };
+  const body = (changes = {}) => ({ ...SCOPE, findings: [minimal], passed: [], ...changes });
+  const withFinding = (changes) => body({ findings: [{ ...minimal, ...changes }] });
+  const good = [body(), body({ findings: [] }), body({ passed: [FP(2)] }), withFinding({ url: "https://x.test/a" }), withFinding({ url: "" }),
+    withFinding({ muted: true, categories: ["a"], service: "s", extra: 1 })];
+  const bad = [
+    body({ format: "atrwall/9" }), body({ format: undefined }), body({ tool: "Bad Tool" }), body({ tool: undefined }), body({ provider: "" }),
+    body({ account: "x".repeat(201) }), body({ findings: {} }), body({ passed: ["nope"] }), body({ findings: [null] }), body({ passed: undefined }),
+    withFinding({ fingerprint: "ABC" }), withFinding({ title: "" }), withFinding({ title: undefined }), withFinding({ severity: "urgent" }),
+    withFinding({ url: "javascript:alert(1)" }), withFinding({ url: "http://x.test" }), withFinding({ muted: "yes" }), withFinding({ muted: null }),
+    withFinding({ categories: "a" }), withFinding({ categories: ["x".repeat(201)] }), withFinding({ categories: Array(51).fill("a") }),
+    withFinding({ detail: "x".repeat(2001) }), withFinding({ detail: null }), withFinding({ resource_uid: 5 }),
+  ];
+  for (const [expected, cases] of [[true, good], [false, bad]]) {
+    for (const item of cases) {
+      const sent = JSON.parse(JSON.stringify(item));
+      const label = JSON.stringify(item).slice(0, 300);
+      assert.equal(matches(sent), expected, `schema: ${label}`);
+      assert.equal((await post("/v1/scans/batch", sent, jwt)).status, expected ? 200 : 400, `server: ${label}`);
+    }
+  }
 });
 
 test("filters by category and first-seen date", async () => {

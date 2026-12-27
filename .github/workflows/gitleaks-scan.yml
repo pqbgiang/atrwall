@@ -1,0 +1,43 @@
+name: Gitleaks scan
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "47 19 * * *" # 02:47 in Vietnam
+
+permissions: {}
+
+concurrency:
+  group: gitleaks-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    # Findings and private repository names must never reach the logs, which are public in a public repo.
+    if: github.ref == 'refs/heads/main' && vars.GITLEAKS_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Gitleaks (version and hash pinned)
+        env:
+          VERSION: 8.30.1
+          SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v$VERSION/gitleaks_${VERSION}_linux_x64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check --quiet
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+
+      - name: Scan and send
+        env:
+          REPOS: ${{ secrets.SCAN_REPOS || github.repository }}
+          TOKEN: ${{ secrets.SCAN_GITHUB_TOKEN || github.token }}
+          ATRWALL_URL: ${{ vars.ATRWALL_URL }}
+        run: bash sources/gitleaks_scan.sh "$RUNNER_TEMP/gitleaks"

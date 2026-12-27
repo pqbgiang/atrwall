@@ -41,7 +41,7 @@ jobs:
       - name: Install Prowler (version and hashes pinned)
         if: env.ENABLED == 'true'
         run: |
-          pip install --quiet --require-hashes -r scripts/requirements.txt
+          pip install --quiet --require-hashes -r sources/requirements.txt
 
       - name: Sign in to AWS
         if: env.ENABLED == 'true' && matrix.provider == 'aws'
@@ -84,4 +84,4 @@ jobs:
         if: env.ENABLED == 'true'
         env:
           ATRWALL_URL: ${{ vars.ATRWALL_URL }}
-        run: python scripts/import_prowler.py "$RUNNER_TEMP/prowler/scan.ocsf.json"
+        run: python sources/prowler_source.py "$RUNNER_TEMP/prowler/scan.ocsf.json"
