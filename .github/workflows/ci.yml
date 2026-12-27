@@ -19,6 +19,7 @@ jobs:
         with:
           node-version: 22
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq redis-server
+      - run: python3 edge/test/edge_test.py
       - run: npm ci
       - run: npm run typecheck
       - run: npm test

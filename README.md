@@ -10,9 +10,10 @@ your own source                         ─┘
 
 Scanners run in GitHub Actions with read-only access. To connect another one, see [SOURCES.md](SOURCES.md).
 
-Two parts protect instead of report:
+Three parts protect instead of report:
 
 - [`@atrwall/guard`](packages/guard): a library that protects your apps from the inside
+- [`atrwall-edge`](edge): Cloudflare firewall rules, rate limits and admin login, managed from one file
 - [`atrwall-server`](server): firewall, SSH and cloud credential protection for AWS and Google Cloud servers
 
 ## Finding statuses

@@ -1,0 +1,12 @@
+{
+  "zone": "example.com",
+  "settings": { "always_use_https": "on", "min_tls_version": "1.2" },
+  "block_paths": ["/.env", "/.git/*", "/.aws/*", "/wp-admin/*", "/wp-login.php", "/xmlrpc.php", "/phpmyadmin/*"],
+  "rate_limits": [
+    { "name": "login", "paths": ["/login", "/api/auth/*"], "requests": 10, "period": 10, "block_seconds": 10 }
+  ],
+  "admin": [
+    { "host": "admin.example.com", "emails": ["you@example.com"], "session_hours": 8 }
+  ],
+  "close_workers_dev": []
+}

@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""Manage Cloudflare edge protection for one zone from a JSON file.
+
+  plan    Show what apply would change. Changes nothing.
+  apply   Make Cloudflare match the file.
+
+Only touches rules and Access applications it made itself, and the settings and Workers you list.
+Needs CLOUDFLARE_API_TOKEN. Python 3.9 or later, standard library only.
+"""
+import argparse
+import json
+import os
+import re
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+API = os.environ.get("ATRWALL_EDGE_API", "https://api.cloudflare.com/client/v4")
+RULE_PREFIX = "atrwall_"
+APP_PREFIX = "atrwall: "
+CUSTOM = "http_request_firewall_custom"
+RATE = "http_ratelimit"
+MANAGED = "http_request_firewall_managed"
+MANAGED_RULESET = "efb7b8c949ac4650a09736fc376e9aee"  # Cloudflare Managed Ruleset
+
+# https://developers.cloudflare.com/waf/custom-rules/ and /waf/rate-limiting-rules/
+PLANS = {
+    "free": {CUSTOM: 5, RATE: 1, "period": 10, "block": 10},
+    "pro": {CUSTOM: 20, RATE: 2, "period": 60, "block": 3600},
+    "business": {CUSTOM: 100, RATE: 5, "period": 600, "block": 86400},
+    "enterprise": {CUSTOM: 1000, RATE: 100, "period": 65535, "block": 86400},
+}
+SETTINGS = {
+    "ssl": ["full", "strict"],
+    "always_use_https": ["on", "off"],
+    "automatic_https_rewrites": ["on", "off"],
+    "min_tls_version": ["1.2", "1.3"],
+    "tls_1_3": ["on", "off"],
+}
+PUBLIC_MAIL = {"gmail.com", "googlemail.com", "outlook.com", "hotmail.com", "yahoo.com", "icloud.com", "proton.me", "protonmail.com"}
+
+
+class Problem(Exception):
+    pass
+
+
+# --- Configuration -----------------------------------------------------------
+
+
+def expect(condition, message):
+    if not condition:
+        raise Problem(message)
+
+
+def expect_keys(value, required, optional, where):
+    expect(isinstance(value, dict), f"{where} must be an object")
+    expect(not set(value) - set(required) - set(optional), f"{where} has unknown settings: {', '.join(sorted(set(value) - set(required) - set(optional)))}")
+    expect(set(required) <= set(value), f"{where} needs: {', '.join(sorted(set(required) - set(value)))}")
+
+
+def is_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def path_expression(paths, where, lower):
+    """Quotes and backslashes are refused, so a path cannot change the meaning of the rule."""
+    expect(isinstance(paths, list) and paths, f"{where} needs at least one path")
+    field = "lower(http.request.uri.path)" if lower else "http.request.uri.path"
+    parts = []
+    for path in paths:
+        expect(isinstance(path, str) and re.fullmatch(r"/[A-Za-z0-9._~%@+,/-]*(/\*)?", path) and path != "/*", f"{where}: invalid path {path!r}. Use \"/path\" or \"/path/*\"")
+        path = path.lower() if lower else path
+        parts.append(f'starts_with({field}, "{path[:-1]}")' if path.endswith("/*") else f'{field} eq "{path}"')
+    return "(" + " or ".join(parts) + ")"
+
+
+def parse_config(raw):
+    expect_keys(raw, ["zone"], ["settings", "managed_rules", "block_paths", "rules", "rate_limits", "admin", "close_workers_dev", "check_urls"], "config")
+    expect(isinstance(raw["zone"], str) and re.fullmatch(r"[a-z0-9.-]+\.[a-z0-9-]+", raw["zone"]), "zone must be a domain name")
+    expect(isinstance(raw.get("managed_rules", False), bool), "managed_rules must be true or false")
+    settings = raw.get("settings", {})
+    expect_keys(settings, [], SETTINGS, "settings")
+    for name, value in settings.items():
+        expect(value in SETTINGS[name], f"settings.{name} must be one of: {', '.join(SETTINGS[name])}")
+
+    rules = {CUSTOM: {}, RATE: {}, MANAGED: {}}
+
+    def add(phase, name, rule):
+        expect(isinstance(name, str) and re.fullmatch(r"[a-z0-9_]{1,40}", name), f"invalid name {name!r}. Use a-z, 0-9 and _")
+        expect(name not in rules[phase], f"duplicate name {name!r}")
+        rules[phase][name] = {"ref": RULE_PREFIX + name, "description": f"atrwall: {name}", "enabled": True, **rule}
+
+    if raw.get("block_paths"):
+        add(CUSTOM, "block_paths", {"action": "block", "expression": path_expression(raw["block_paths"], "block_paths", True)})
+    for rule in raw.get("rules", []):
+        expect_keys(rule, ["name", "expression", "action"], [], "rule")
+        expect(rule["action"] in ("block", "managed_challenge"), "a rule's action must be block or managed_challenge")
+        expect(isinstance(rule["expression"], str) and rule["expression"].strip() not in ("", "true"), f"rule {rule['name']} would match every request")
+        add(CUSTOM, rule["name"], {"action": rule["action"], "expression": rule["expression"]})
+    for limit in raw.get("rate_limits", []):
+        expect_keys(limit, ["name", "paths", "requests", "period"], ["block_seconds"], "rate limit")
+        block = limit.get("block_seconds", 10)
+        expect(all(map(is_count, (limit["requests"], limit["period"], block))), f"rate limit {limit['name']} needs whole numbers above 0")
+        add(RATE, limit["name"], {
+            "action": "block",
+            "expression": path_expression(limit["paths"], f"rate limit {limit['name']}", False),
+            "ratelimit": {
+                "characteristics": ["cf.colo.id", "ip.src"], "period": limit["period"],
+                "requests_per_period": limit["requests"], "mitigation_timeout": block,
+            },
+        })
+    if raw.get("managed_rules"):
+        add(MANAGED, "managed_rules", {"action": "execute", "expression": "true", "action_parameters": {"id": MANAGED_RULESET}})
+
+    apps = {}
+    for app in raw.get("admin", []):
+        expect_keys(app, ["host"], ["emails", "email_domains", "session_hours"], "admin")
+        host = app["host"]
+        expect(isinstance(host, str) and re.fullmatch(r"[a-z0-9.-]+(/[A-Za-z0-9._~/-]*)?", host), f"invalid admin host {host!r}")
+        name = host.split("/")[0]
+        expect(name == raw["zone"] or name.endswith("." + raw["zone"]), f"admin host {host} is not in {raw['zone']}")
+        emails, domains = app.get("emails", []), app.get("email_domains", [])
+        expect(emails or domains, f"admin host {host} needs emails or email_domains")
+        expect(all(isinstance(e, str) and re.fullmatch(r"[^@\s*]+@[^@\s*]+\.[^@\s*]+", e) for e in emails), f"admin host {host} has an invalid email")
+        for domain in domains:
+            expect(isinstance(domain, str) and re.fullmatch(r"[a-z0-9.-]+\.[a-z]+", domain), f"invalid email domain {domain!r}")
+            expect(domain not in PUBLIC_MAIL, f"{domain} would let anyone in. List single emails instead")
+        hours = app.get("session_hours", 8)
+        expect(is_count(hours) and hours <= 720, "session_hours must be 1 to 720")
+        expect(APP_PREFIX + host not in apps, f"duplicate admin host {host}")
+        include = [{"email": {"email": e.lower()}} for e in emails] + [{"email_domain": {"domain": d}} for d in domains]
+        apps[APP_PREFIX + host] = {
+            "name": APP_PREFIX + host, "type": "self_hosted", "domain": host, "session_duration": f"{hours}h",
+            "policies": [{"name": APP_PREFIX + "allowed people", "decision": "allow", "include": include}],
+        }
+
+    workers = raw.get("close_workers_dev", [])
+    expect(isinstance(workers, list) and all(isinstance(w, str) and re.fullmatch(r"[A-Za-z0-9_-]+", w) for w in workers), "close_workers_dev must list Worker names")
+    urls = raw.get("check_urls", [])
+    expect(isinstance(urls, list) and all(isinstance(u, str) and u.startswith("https://") for u in urls), "check_urls must list https:// addresses")
+    expect("ssl" not in settings or urls, "changing ssl can take a site offline, so add at least one address to check_urls")
+    return {"zone": raw["zone"], "settings": settings, "rules": rules, "apps": apps, "workers": workers, "urls": urls}
+
+
+# --- Cloudflare --------------------------------------------------------------
+
+
+def call(method, path, body=None, missing_ok=False):
+    request = urllib.request.Request(
+        API + path, method=method, data=None if body is None else json.dumps(body).encode(),
+        headers={"Authorization": "Bearer " + os.environ["CLOUDFLARE_API_TOKEN"], "Content-Type": "application/json", "User-Agent": "atrwall-edge"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        if error.code == 404 and missing_ok:
+            return None
+        try:
+            reason = "; ".join(str(e.get("message")) for e in json.load(error)["errors"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            reason = "no details"
+        hint = " Check the token's permissions." if error.code in (401, 403) else ""
+        raise Problem(f"{method} {path.split('?')[0]}: HTTP {error.code}, {reason}.{hint}") from None
+    except (urllib.error.URLError, TimeoutError) as error:
+        raise Problem(f"cannot reach Cloudflare: {error}") from None
+
+
+def call_all(path):
+    items, page = [], 1
+    while True:
+        reply = call("GET", f"{path}?per_page=50&page={page}")
+        items += reply["result"] or []
+        if page >= ((reply.get("result_info") or {}).get("total_pages") or 1):
+            return items
+        page += 1
+
+
+def covers(actual, wanted):
+    """True when actual has every wanted value. Cloudflare adds fields of its own."""
+    if isinstance(wanted, dict):
+        return isinstance(actual, dict) and all(k in actual and covers(actual[k], v) for k, v in wanted.items())
+    if isinstance(wanted, list):
+        return isinstance(actual, list) and len(actual) == len(wanted) and all(any(covers(a, w) for a in actual) for w in wanted)
+    return actual == wanted
+
+
+class Change:
+    def __init__(self, text, run, opens=False):
+        self.text, self.run, self.opens = text, run, opens
+
+
+def find_zone(name):
+    zones = call("GET", "/zones?name=" + urllib.parse.quote(name))["result"]
+    expect(len(zones) == 1, f"zone {name} was not found. Check the name and the token's zone access")
+    return zones[0]
+
+
+def rule_changes(zone, phase, wanted, limits):
+    base = f"/zones/{zone['id']}/rulesets"
+    reply = call("GET", f"{base}/phases/{phase}/entrypoint", missing_ok=True)
+    ruleset = reply["result"] if reply else None
+    existing = (ruleset or {}).get("rules") or []
+    ours = {r["ref"]: r for r in existing if r.get("ref", "").startswith(RULE_PREFIX)}
+    others = [r for r in existing if r.get("ref") not in ours]
+    if phase == MANAGED and any(r["action"] == "execute" and r.get("enabled", True) and (r.get("action_parameters") or {}).get("id") == MANAGED_RULESET for r in others):
+        wanted = {}  # Already on, set up by someone else.
+    if phase in limits:
+        total = len(others) + len(wanted)
+        expect(not wanted or total <= limits[phase], f"this plan allows {limits[phase]} rules in {phase}, but {total} are needed ({len(others)} are not managed here)")
+
+    label = {CUSTOM: "firewall rule", RATE: "rate limit", MANAGED: "managed rules"}[phase]
+    refs = {rule["ref"] for rule in wanted.values()}
+    # Removals first, to stay within the plan's limit.
+    changes = [
+        Change(f"remove {label} {ref[len(RULE_PREFIX):]}", lambda r=rule: call("DELETE", f"{base}/{ruleset['id']}/rules/{r['id']}"))
+        for ref, rule in ours.items() if ref not in refs
+    ]
+    created = {"id": ruleset["id"] if ruleset else None}
+
+    def add(rule):
+        if created["id"]:
+            call("POST", f"{base}/{created['id']}/rules", rule)
+        else:
+            created["id"] = call("PUT", f"{base}/phases/{phase}/entrypoint", {"rules": [rule]})["result"]["id"]
+
+    for name, rule in wanted.items():
+        current = ours.get(rule["ref"])
+        if current is None:
+            changes.append(Change(f"add {label} {name}: {rule['action']} {rule['expression']}", lambda r=rule: add(r)))
+        elif not covers(current, rule):
+            changes.append(Change(f"change {label} {name}: {rule['action']} {rule['expression']}",
+                                  lambda r=rule, i=current["id"]: call("PATCH", f"{base}/{ruleset['id']}/rules/{i}", r)))
+    return changes
+
+
+def app_changes(zone, wanted):
+    base = f"/accounts/{zone['account']['id']}/access/apps"
+    # One token can manage several zones, so leave the other zones' applications alone.
+    ours = {}
+    for app in call_all(base):
+        host = (app.get("domain") or "").split("/")[0]
+        if app.get("name", "").startswith(APP_PREFIX) and (host == zone["name"] or host.endswith("." + zone["name"])):
+            ours[app["name"]] = app
+    changes = []
+    for name, app in wanted.items():
+        people = ", ".join(next(iter(rule.values())).popitem()[1] for rule in json.loads(json.dumps(app["policies"][0]["include"])))
+        if name not in ours:
+            changes.append(Change(f"require login for {app['domain']}: {people}", lambda a=app: call("POST", base, a)))
+        elif not covers(ours[name], app):
+            changes.append(Change(f"change login for {app['domain']}: {people}", lambda a=app, i=ours[name]["id"]: call("PUT", f"{base}/{i}", a)))
+    removals = [
+        Change(f"REMOVE LOGIN for {app['domain']}, which makes it public", lambda i=app["id"]: call("DELETE", f"{base}/{i}"), opens=True)
+        for name, app in ours.items() if name not in wanted
+    ]
+    return changes, removals
+
+
+def setting_changes(zone, wanted):
+    changes, before = [], {}
+    for name, value in wanted.items():
+        path = f"/zones/{zone['id']}/settings/{name}"
+        current = call("GET", path)["result"]["value"]
+        if current != value and not (name == "tls_1_3" and value == "on" and current == "zrt"):
+            before[name] = current
+            changes.append(Change(f"set {name}: {current} -> {value}", lambda p=path, v=value: call("PATCH", p, {"value": v})))
+    return changes, before
+
+
+def worker_changes(zone, workers):
+    account = f"/accounts/{zone['account']['id']}/workers"
+    changes = []
+    for worker in workers:
+        path = f"{account}/scripts/{worker}/subdomain"
+        reply = call("GET", path, missing_ok=True)
+        expect(reply, f"Worker {worker} was not found")
+        if not reply["result"].get("enabled") and not reply["result"].get("previews_enabled"):
+            continue
+        domains = call("GET", f"{account}/domains?service={worker}")["result"] or []
+        routes = call("GET", f"/zones/{zone['id']}/workers/routes")["result"] or []
+        reachable = any(d.get("enabled", True) for d in domains) or any(r.get("script") == worker for r in routes)
+        expect(reachable, f"Worker {worker} has no custom domain or route, so closing workers.dev would take it offline. Add a domain first")
+        changes.append(Change(f"close workers.dev and preview addresses of {worker}", lambda p=path: call("POST", p, {"enabled": False, "previews_enabled": False})))
+    return changes
+
+
+def working(urls):
+    """The addresses that answer. A login page or refusal counts, a server or certificate error does not."""
+    good = set()
+    for url in urls:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "atrwall-edge"}), timeout=15):
+                good.add(url)
+        except urllib.error.HTTPError as error:
+            if error.code < 500:
+                good.add(url)
+        except (urllib.error.URLError, OSError):
+            pass
+    return good
+
+
+def make_plan(config):
+    zone = find_zone(config["zone"])
+    plan = (zone.get("plan") or {}).get("legacy_id", "free")
+    limits = PLANS.get(plan, PLANS["enterprise" if plan.startswith("ent") else "free"])
+    for name, rule in config["rules"][RATE].items():
+        ratelimit = rule["ratelimit"]
+        expect(ratelimit["period"] <= limits["period"] and ratelimit["mitigation_timeout"] <= limits["block"],
+               f"rate limit {name}: the {plan} plan allows period up to {limits['period']} and block_seconds up to {limits['block']}")
+    expect(not config["rules"][MANAGED] or plan != "free", "managed_rules needs a paid plan. The Free plan has its own set, which is always on")
+
+    logins, removals = app_changes(zone, config["apps"])
+    settings, before = setting_changes(zone, config["settings"])
+    rules = [change for phase in (MANAGED, CUSTOM, RATE) for change in rule_changes(zone, phase, config["rules"][phase], limits)]
+    # Logins first and removals last, so a failure halfway leaves more protection, not less.
+    return zone, logins + rules, settings, worker_changes(zone, config["workers"]) + removals, before
+
+
+def apply(config, allow_public, pause):
+    zone, first, settings, last, before = make_plan(config)
+    opening = [change.text for change in last if change.opens]
+    expect(not opening or allow_public, "stopped: " + "; ".join(opening) + ". Use --allow-public if you mean it")
+    for change in first:
+        change.run()
+        print("done: " + change.text)
+    if settings:
+        good = working(config["urls"])
+        try:
+            for change in settings:
+                change.run()
+                print("done: " + change.text)
+            for _ in range(3 if good else 0):
+                time.sleep(pause)
+                broken = good - working(good)
+                expect(not broken, f"{', '.join(sorted(broken))} stopped working")
+        except Problem as problem:
+            for name, value in before.items():
+                call("PATCH", f"/zones/{zone['id']}/settings/{name}", {"value": value})
+            raise Problem(f"{problem}. The earlier settings are back: {json.dumps(before)}") from None
+    for change in last:
+        change.run()
+        print("done: " + change.text)
+    _, first, settings, last, _ = make_plan(config)
+    left = [change.text for change in first + settings + last]
+    expect(not left, "Cloudflare still differs from the file: " + "; ".join(left))
+    print("Cloudflare matches the file.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("command", choices=["plan", "apply"])
+    parser.add_argument("config")
+    parser.add_argument("--fail-on-changes", action="store_true", help="plan: exit with 3 when something differs")
+    parser.add_argument("--allow-public", action="store_true", help="apply: allow removing a login")
+    parser.add_argument("--pause", type=float, default=10, help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    try:
+        with open(args.config, encoding="utf-8") as handle:
+            config = parse_config(json.load(handle))
+    except (OSError, json.JSONDecodeError) as error:
+        raise Problem(f"cannot read {args.config}: {error}") from None
+    expect(os.environ.get("CLOUDFLARE_API_TOKEN"), "CLOUDFLARE_API_TOKEN is not set")
+    if args.command == "apply":
+        apply(config, args.allow_public, args.pause)
+        return 0
+    _, first, settings, last, _ = make_plan(config)
+    changes = first + settings + last
+    for change in changes:
+        print("would " + change.text)
+    print(f"{len(changes)} changes" if changes else "Cloudflare matches the file.")
+    return 3 if changes and args.fail_on_changes else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Problem as problem:
+        print(f"atrwall-edge: {problem}", file=sys.stderr)
+        sys.exit(2)

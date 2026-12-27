@@ -1,0 +1,34 @@
+name: atrwall edge
+description: Plan or apply Cloudflare edge protection from a JSON file. Private repositories only.
+inputs:
+  command:
+    description: plan, apply or drift
+    required: true
+  config:
+    description: Path to the JSON file
+    default: edge.json
+  token:
+    description: Cloudflare API token
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        COMMAND: ${{ inputs.command }}
+        CONFIG: ${{ inputs.config }}
+        CLOUDFLARE_API_TOKEN: ${{ inputs.token }}
+        GH_TOKEN: ${{ github.token }}
+        TOOL: ${{ github.action_path }}/atrwall-edge
+      run: |
+        # The plan names admin hosts, emails and rules, and logs of a public repository are public.
+        if [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .private)" != true ]; then
+          echo "::error::Run this from a private repository"
+          exit 1
+        fi
+        case "$COMMAND" in
+          plan) python3 "$TOOL" plan "$CONFIG" ;;
+          apply) python3 "$TOOL" apply "$CONFIG" ;;
+          drift) python3 "$TOOL" plan "$CONFIG" --fail-on-changes ;;
+          *) echo "::error::command must be plan, apply or drift"; exit 1 ;;
+        esac
