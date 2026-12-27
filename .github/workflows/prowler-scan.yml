@@ -24,9 +24,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        provider: [aws, gcp]
+        provider: [aws, gcp, cloudflare]
     env:
-      ENABLED: ${{ (matrix.provider == 'aws' && vars.AWS_ENABLED == 'true') || (matrix.provider == 'gcp' && vars.GCP_ENABLED == 'true') }}
+      ENABLED: ${{ (matrix.provider == 'aws' && vars.AWS_ENABLED == 'true') || (matrix.provider == 'gcp' && vars.GCP_ENABLED == 'true') || (matrix.provider == 'cloudflare' && vars.CLOUDFLARE_ENABLED == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: env.ENABLED == 'true'
@@ -63,10 +63,16 @@ jobs:
         if: env.ENABLED == 'true'
         env:
           PROVIDER: ${{ matrix.provider }}
-          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+          GCP_PROJECT_ID: ${{ matrix.provider == 'gcp' && secrets.GCP_PROJECT_ID || '' }}
+          # Read-only and separate from the deploy token.
+          CLOUDFLARE_API_TOKEN: ${{ matrix.provider == 'cloudflare' && secrets.CLOUDFLARE_SCAN_TOKEN || '' }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ matrix.provider == 'cloudflare' && secrets.CLOUDFLARE_ACCOUNT_ID || '' }}
         run: |
           args=()
-          if [ "$PROVIDER" = gcp ]; then args=(--project-id "$GCP_PROJECT_ID"); fi
+          case "$PROVIDER" in
+            gcp) args=(--project-id "$GCP_PROJECT_ID") ;;
+            cloudflare) args=(--account-id "$CLOUDFLARE_ACCOUNT_ID") ;;
+          esac
           if ! prowler "$PROVIDER" "${args[@]}" --output-formats json-ocsf \
             --output-directory "$RUNNER_TEMP/prowler" --output-filename scan \
             --ignore-exit-code-3 --only-logs --log-level CRITICAL > "$RUNNER_TEMP/prowler.log" 2>&1; then

@@ -1,10 +1,10 @@
 # atrwall
 
-Runs [Prowler](https://github.com/prowler-cloud/prowler) against AWS and Google Cloud, and keeps the results in a Cloudflare Worker that a dashboard can read.
+Runs [Prowler](https://github.com/prowler-cloud/prowler) against AWS, Google Cloud and Cloudflare, and keeps the results in a Cloudflare Worker that a dashboard can read.
 
 ```
 GitHub Actions ─► Prowler ─► trim ─► Worker ─► D1 ─► your dashboard
-   (read-only, no stored cloud keys)
+   (read-only access)
 ```
 
 ## Finding statuses
@@ -65,6 +65,17 @@ A scan must finish within the role's one-hour session. For a longer one, raise t
 3. Let that identity impersonate the service account (`Workload Identity User`).
 4. Add the secrets `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT` and `GCP_PROJECT_ID`, and the variable `GCP_ENABLED` = `true`.
 
+### 4. Cloudflare posture
+
+Finds Workers open on `workers.dev`, public preview URLs and R2 buckets, plain-text secrets, and weak WAF, rate limit, TLS and DNS settings.
+
+1. Create a **second** API token with read permissions only. Don't reuse the deploy token. Start with Account Settings, Workers Scripts, Workers R2 Storage, Zone, Zone Settings, DNS, Firewall Services and Zone WAF.
+2. Add it as the secret `CLOUDFLARE_SCAN_TOKEN`, and set the variable `CLOUDFLARE_ENABLED` = `true`. It also uses `CLOUDFLARE_ACCOUNT_ID` from step 1.
+
+Unlike AWS and Google Cloud, this needs a stored token, so give it an expiry date. A missing permission appears in the log as "not verified".
+
+`atrwall` itself will be reported while it runs on `workers.dev`. That finding is correct.
+
 Then run the **Prowler scan** workflow. It also runs every night at 02:17 Vietnam time.
 
 ## Reading results
@@ -72,7 +83,11 @@ Then run the **Prowler scan** workflow. It also runs every night at 02:17 Vietna
 Send `Authorization: Bearer <READ_TOKEN>` from your server, never from a browser.
 
 - `GET /v1/summary`: counts by account, status and severity, plus recent scans
-- `GET /v1/findings?status=open&severity=high&provider=aws&account=&limit=50&offset=0`
+- `GET /v1/findings?status=open&severity=high&provider=aws&limit=50&offset=0`
+  - `category=internet-exposed`: only findings in that Prowler category
+  - `since=2026-12-27`: only findings first seen from that date
+
+For a "fix first" list, start with `severity=critical`, then `severity=high&category=internet-exposed`.
 
 ## Security
 

@@ -29,24 +29,26 @@ def fingerprint(*parts):
 
 
 def normalize(report):
-    """Return {(provider, account): {"findings": [...], "passed": [...]}}."""
+    """Return {(provider, account): {"findings": [...], "passed": [...], "unverified": n}}."""
     groups = {}
     for item in report:
         status = item.get("status_code")
-        if status not in ("PASS", "FAIL"):
-            continue  # MANUAL checks are neither proof of a problem nor of a fix
         cloud = item.get("cloud") or {}
         extra = item.get("unmapped") or {}
         provider = extra.get("provider") or cloud.get("provider") or ""
         account = (cloud.get("account") or {}).get("uid") or extra.get("provider_uid") or ""
         if not provider or not account:
             raise ValueError("report has a finding with no provider or account")
+        group = groups.setdefault((provider, account), {"findings": {}, "passed": set(), "unverified": 0})
+        if status not in ("PASS", "FAIL"):
+            # MANUAL proves neither a problem nor a fix, often because of a missing permission.
+            group["unverified"] += 1
+            continue
         resource = (item.get("resources") or [{}])[0]
         check = item["metadata"]["event_code"]
         region = resource.get("region") or cloud.get("region") or ""
         resource_uid = resource.get("uid") or resource.get("name") or ""
         key = fingerprint(provider, account, check, region, resource_uid)
-        group = groups.setdefault((provider, account), {"findings": {}, "passed": set()})
         if status == "PASS":
             group["passed"].add(key)
             continue
@@ -73,6 +75,7 @@ def normalize(report):
         k: {
             "findings": list(g["findings"].values()),
             "passed": sorted(g["passed"] - g["findings"].keys()),
+            "unverified": g["unverified"],
         }
         for k, g in groups.items()
     }
@@ -120,13 +123,17 @@ def post(base, path, body, get_token):
 
 def send(base, groups, get_token):
     for (provider, account), group in groups.items():
+        if not group["findings"] and not group["passed"]:
+            print(f"::warning::{provider}: one account returned only unverified checks, skipped")
+            continue
         scope = {"provider": provider, "account": account}
         for batch in chunks(group["findings"], FINDINGS_PER_BATCH):
             post(base, "/v1/scans/batch", {**scope, "findings": batch, "passed": []}, get_token)
         for batch in chunks(group["passed"], PASSED_PER_BATCH):
             post(base, "/v1/scans/batch", {**scope, "findings": [], "passed": batch}, get_token)
         result = post(base, "/v1/scans/complete", {**scope, "expected": len(group["findings"])}, get_token)
-        print(f"{provider}: sent {len(group['findings'])} failed, {len(group['passed'])} passed, {result['stale']} now stale")
+        print(f"{provider}: sent {len(group['findings'])} failed, {len(group['passed'])} passed, "
+              f"{group['unverified']} not verified, {result['stale']} now stale")
 
 
 def main():
@@ -136,11 +143,11 @@ def main():
     args = parser.parse_args()
     with open(args.report, encoding="utf-8") as handle:
         groups = normalize(json.load(handle))
-    if not groups:
+    if not any(g["findings"] or g["passed"] for g in groups.values()):
         raise SystemExit("Prowler returned no results. Check the cloud permissions.")
     if args.dry_run:
         for (provider, _), group in groups.items():
-            print(f"{provider}: {len(group['findings'])} failed, {len(group['passed'])} passed")
+            print(f"{provider}: {len(group['findings'])} failed, {len(group['passed'])} passed, {group['unverified']} not verified")
         return
     base = os.environ.get("ATRWALL_URL", "").rstrip("/")
     if not base.startswith("https://"):

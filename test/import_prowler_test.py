@@ -41,8 +41,10 @@ class NormalizeTest(unittest.TestCase):
         group = self.group([variant(status="Suppressed"), FAIL])
         self.assertFalse(group["findings"][0]["muted"])
 
-    def test_manual_is_ignored(self):
-        self.assertEqual(normalize([variant(status_code="MANUAL")]), {})
+    def test_manual_is_counted_but_never_a_result(self):
+        self.assertEqual(
+            self.group([variant(status_code="MANUAL")]), {"findings": [], "passed": [], "unverified": 1}
+        )
 
 
 if __name__ == "__main__":

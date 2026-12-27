@@ -179,14 +179,21 @@ async function listFindings(url: URL, env: Env): Promise<Response> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new HttpError(400, "invalid limit");
   if (!Number.isInteger(offset) || offset < 0) throw new HttpError(400, "invalid offset");
 
+  const since = url.searchParams.get("since");
+  if (since && !/^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d{3})?Z)?$/.test(since)) {
+    throw new HttpError(400, "invalid since, use 2026-12-27 or 2026-12-27T00:00:00Z");
+  }
+
   const { results } = await env.DB.prepare(
     `SELECT * FROM findings
      WHERE status = ?1 AND (?2 IS NULL OR severity = ?2) AND (?3 IS NULL OR provider = ?3)
-       AND (?4 IS NULL OR account = ?4)
+       AND (?4 IS NULL OR account = ?4) AND (?7 IS NULL OR first_seen_at >= ?7)
+       AND (?8 IS NULL OR EXISTS (SELECT 1 FROM json_each(categories) WHERE value = ?8))
      ORDER BY CASE severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END,
        first_seen_at, fingerprint
      LIMIT ?5 OFFSET ?6`,
-  ).bind(status, severity, url.searchParams.get("provider"), url.searchParams.get("account"), limit + 1, offset)
+  ).bind(status, severity, url.searchParams.get("provider"), url.searchParams.get("account"), limit + 1, offset,
+    since, url.searchParams.get("category"))
     .all<Record<string, unknown>>();
   const more = results.length > limit;
   return json({

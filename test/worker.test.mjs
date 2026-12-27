@@ -124,3 +124,13 @@ test("rejects malformed findings and pages results by severity", async () => {
   assert.equal(page.next_offset, 1);
   assert.deepEqual(page.findings[0].categories, ["internet-exposed"]);
 });
+
+test("filters by category and first-seen date", async () => {
+  await scan(1, [finding(1), finding(2, { categories: ["logging"] })]);
+  const count = async (query) => (await (await get(`/v1/findings?${query}`)).json()).findings.length;
+  assert.equal(await count("category=internet-exposed"), 1);
+  assert.equal(await count("category=internet"), 0);
+  assert.equal(await count("since=2020-01-01"), 2);
+  assert.equal(await count("since=2999-01-01T00:00:00Z"), 0);
+  assert.equal((await get("/v1/findings?since=yesterday")).status, 400);
+});
