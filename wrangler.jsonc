@@ -10,8 +10,11 @@
   "preview_urls": false,
   "observability": { "enabled": true },
   "vars": {
-    "ALLOWED_WORKFLOWS": "pqbgiang/atrwall/.github/workflows/prowler-scan.yml@refs/heads/main"
+    "ALLOWED_WORKFLOWS": "pqbgiang/atrwall/.github/workflows/prowler-scan.yml@refs/heads/main",
+    // Guard events hold IP addresses and user IDs, so keep them only as long as you need.
+    "EVENT_RETENTION_DAYS": "30"
   },
+  "triggers": { "crons": ["41 18 * * *"] },
   "d1_databases": [
     // The deploy workflow replaces this ID with the D1_DATABASE_ID variable.
     { "binding": "DB", "database_name": "atrwall", "database_id": "00000000-0000-0000-0000-000000000000" }

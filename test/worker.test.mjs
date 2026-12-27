@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { after, before, beforeEach, test } from "node:test";
 import { build } from "esbuild";
@@ -9,6 +9,8 @@ import { convertV4MiniflareOptions, Miniflare } from "miniflare";
 const WORKFLOW = "me/repo/.github/workflows/scan.yml@refs/heads/main";
 const ISSUER = "https://issuer.test";
 const SCOPE = { provider: "aws", account: "123" };
+const SHOP = "s".repeat(32);
+const BLOG = "b".repeat(32);
 const FP = (n) => String(n).padStart(32, "0");
 let mf, keys, jwksServer;
 
@@ -21,18 +23,18 @@ before(async () => {
   mf = new Miniflare(convertV4MiniflareOptions({
     modules: true, script: bundle.outputFiles[0].text, compatibilityDate: "2026-12-01", d1Databases: ["DB"],
     bindings: {
-      ALLOWED_WORKFLOWS: WORKFLOW, READ_TOKEN: "reader", OIDC_ISSUER: ISSUER,
+      ALLOWED_WORKFLOWS: WORKFLOW, READ_TOKEN: "reader", EVENT_RETENTION_DAYS: "30", EVENT_TOKENS: JSON.stringify({ shop: SHOP, blog: BLOG }), OIDC_ISSUER: ISSUER,
       OIDC_JWKS_URL: `http://127.0.0.1:${jwksServer.address().port}/`,
     },
   }));
   const db = await mf.getD1Database("DB");
-  const sql = readFileSync("migrations/0001_init.sql", "utf8").replace(/--.*$/gm, "");
+  const sql = readdirSync("migrations").sort().map((f) => readFileSync(`migrations/${f}`, "utf8")).join("\n").replace(/--.*$/gm, "");
   for (const statement of sql.split(";")) if (statement.trim()) await db.prepare(statement).run();
 });
 after(async () => { await mf?.dispose(); jwksServer?.close(); });
 beforeEach(async () => {
   const db = await mf.getD1Database("DB");
-  await db.batch([db.prepare("DELETE FROM findings"), db.prepare("DELETE FROM scans")]);
+  await db.batch([db.prepare("DELETE FROM findings"), db.prepare("DELETE FROM scans"), db.prepare("DELETE FROM guard_events")]);
 });
 
 const token = (run = 1, { claims = {}, audience = "atrwall", issuer = ISSUER, key = keys.privateKey, exp = "5m" } = {}) =>
@@ -133,4 +135,49 @@ test("filters by category and first-seen date", async () => {
   assert.equal(await count("since=2020-01-01"), 2);
   assert.equal(await count("since=2999-01-01T00:00:00Z"), 0);
   assert.equal((await get("/v1/findings?since=yesterday")).status, 400);
+});
+
+const event = (extra = {}) => ({ rule: "access", action: "log", reason: "not signed in", path: "/admin", ip: "1.1.1.1", count: 1, ...extra });
+const events = async (query = "") => (await (await get(`/v1/events?${query}`)).json()).events;
+
+test("guard events are grouped by app, and the app comes from its token", async () => {
+  assert.equal((await post("/v1/events", { events: [event({ count: 3 })] }, SHOP)).status, 200);
+  assert.equal((await post("/v1/events", { events: [event({ count: 2 }), event({ action: "block", app: "blog" })] }, SHOP)).status, 200);
+  assert.equal((await post("/v1/events", { events: [event()] }, BLOG)).status, 200);
+  const shop = await events("app=shop&action=log");
+  assert.deepEqual(shop.map((e) => [e.path, e.count]), [["/admin", 5]]);
+  const { counts } = await (await get("/v1/events/summary")).json();
+  assert.deepEqual(counts.map((c) => [c.app, c.action, c.count]).sort(), [["blog", "log", 1], ["shop", "block", 1], ["shop", "log", 5]]);
+});
+
+test("event tokens can only write events, and bad events are refused", async () => {
+  assert.equal((await post("/v1/events", { events: [event()] }, "x".repeat(32))).status, 401);
+  assert.equal((await get("/v1/events", SHOP)).status, 401);
+  assert.equal((await post("/v1/scans/batch", {}, SHOP)).status, 401);
+  for (const bad of [event({ rule: "x" }), event({ count: 0 }), event({ count: 1.5 }), event({ path: "x".repeat(301) }), event({ ip: 5 }), null]) {
+    assert.equal((await post("/v1/events", { events: [bad] }, SHOP)).status, 400);
+  }
+  assert.equal((await post("/v1/events", { events: Array(101).fill(event()) }, SHOP)).status, 400);
+});
+
+test("a flood of different events cannot fill the database", async () => {
+  for (let i = 0; i < 25; i++) {
+    const batch = Array.from({ length: 100 }, (_, j) => event({ path: `/scan/${i}/${j}` }));
+    assert.equal((await post("/v1/events", { events: batch }, SHOP)).status, 200);
+  }
+  await post("/v1/events", { events: [event({ path: "/scan/0/0" })] }, SHOP);
+  const db = await mf.getD1Database("DB");
+  const { n, total } = await db.prepare("SELECT count(*) n, sum(count) total FROM guard_events").first();
+  assert.ok(n <= 2002, `${n} rows`);
+  assert.equal(total, 2501);
+  assert.equal((await db.prepare("SELECT count FROM guard_events WHERE path = '/scan/0/0'").first("count")) >= 2, true);
+});
+
+test("the daily job deletes only events past the retention period", async () => {
+  await post("/v1/events", { events: [event()] }, SHOP);
+  const db = await mf.getD1Database("DB");
+  await db.prepare("INSERT INTO guard_events SELECT app, '2020-01-01T00', id, rule, action, reason, limit_name, method, path, ip, user_id, tenant, agent, tool, host, count, first_at, last_at FROM guard_events").run();
+  const worker = await mf.getWorker();
+  await worker.scheduled({ cron: "41 18 * * *" });
+  assert.equal(await db.prepare("SELECT count(*) n FROM guard_events").first("n"), 1);
 });

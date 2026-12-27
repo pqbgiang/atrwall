@@ -3,8 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "test": "node --test test/*.test.mjs && python3 -m unittest discover -s test -p '*_test.py'",
+    "typecheck": "tsc --noEmit && npm run build --workspaces",
+    "test": "node --test test/*.test.mjs && python3 -m unittest discover -s test -p '*_test.py' && npm test --workspaces",
     "deploy": "wrangler deploy"
   },
   "dependencies": {
@@ -16,5 +16,9 @@
     "miniflare": "5.20261217.1",
     "typescript": "7.1.2",
     "wrangler": "4.177.0"
-  }
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "license": "Apache-2.0"
 }
