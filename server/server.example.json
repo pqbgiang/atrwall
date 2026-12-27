@@ -1,0 +1,9 @@
+{
+  "inbound": [
+    { "port": 443, "from": ["any"] }
+  ],
+  "metadata_users": [],
+  "metadata_containers": false,
+  "outbound_tcp_ports": null,
+  "ssh": { "harden": true, "allow_tunnels": false, "two_factor": false }
+}

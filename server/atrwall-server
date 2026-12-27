@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""Protect a Linux server on AWS or Google Cloud: firewall, cloud credentials, SSH and kernel settings.
+
+  check     Report weak spots. Changes nothing.
+  plan      Show what apply would do. Changes nothing.
+  apply     Apply, then undo automatically unless you confirm in time.
+  confirm   Keep the applied settings, also after a reboot.
+  undo      Remove everything this tool set.
+
+Python 3.9 or later, standard library only. Needs nftables and systemd.
+"""
+import argparse
+import ipaddress
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+CONFIG = "/etc/atrwall/server.json"
+STATE = "/var/lib/atrwall-server/state.json"
+INSTALLED = "/usr/local/sbin/atrwall-server"
+FIREWALL = "/etc/atrwall/firewall.nft"
+SSHD = "/etc/ssh/sshd_config.d/00-atrwall.conf"
+SYSCTL = "/etc/sysctl.d/60-atrwall.conf"
+UNIT = "/etc/systemd/system/atrwall-server.service"
+TIMER = "atrwall-rollback"
+
+SOURCES = {
+    "any": ["0.0.0.0/0", "::/0"],
+    # https://docs.cloud.google.com/vpc/docs/routes
+    "google-iap": ["35.235.240.0/20", "2600:2d00:1:7::/64"],
+    "google-lb": ["35.191.0.0/16", "130.211.0.0/22", "2600:2d00:1:1::/64"],
+}
+CONTAINER_INTERFACES = ["docker0", "br-*", "podman*", "cni*", "virbr*"]
+METADATA_V4 = "169.254.169.254"
+METADATA_V6 = "{ fd00:ec2::254, fd20:ce::254 }"
+
+SYSCTLS = {
+    "kernel.yama.ptrace_scope": "1",  # a process cannot read another one's memory
+    "kernel.kptr_restrict": "2",
+    "kernel.dmesg_restrict": "1",
+    "kernel.unprivileged_bpf_disabled": "2",
+    "fs.protected_hardlinks": "1",
+    "fs.protected_symlinks": "1",
+    "net.ipv4.tcp_syncookies": "1",
+    "net.ipv4.conf.all.accept_redirects": "0",
+    "net.ipv6.conf.all.accept_redirects": "0",
+    "net.ipv4.conf.all.send_redirects": "0",
+    "net.ipv4.conf.all.accept_source_route": "0",
+}
+
+UNIT_TEXT = f"""[Unit]
+Description=atrwall server protection
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target ssh.service sshd.service shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart={INSTALLED} boot
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+class Problem(Exception):
+    pass
+
+
+def run(*command, check=True, stdin=None):
+    result = subprocess.run(command, input=stdin, capture_output=True, text=True)
+    if check and result.returncode != 0:
+        raise Problem(f"{' '.join(command[:3])} failed: {(result.stderr or result.stdout).strip()[:500]}")
+    return result
+
+
+# --- Configuration -----------------------------------------------------------
+
+
+def expect_keys(value, allowed, where):
+    if not isinstance(value, dict):
+        raise Problem(f"{where} must be an object")
+    unknown = set(value) - set(allowed)
+    if unknown:
+        raise Problem(f"{where} has unknown settings: {', '.join(sorted(unknown))}")
+
+
+def parse_port(value):
+    match = re.fullmatch(r"(\d{1,5})(?:-(\d{1,5}))?", str(value))
+    if isinstance(value, bool) or not match:
+        raise Problem(f"invalid port {value!r}")
+    first, last = int(match[1]), int(match[2] or match[1])
+    if not 1 <= first <= last <= 65535:
+        raise Problem(f"invalid port {value!r}")
+    return first, last
+
+
+def parse_config(raw):
+    expect_keys(raw, ["inbound", "trusted_interfaces", "metadata_users", "metadata_containers", "outbound_tcp_ports", "ssh"], "config")
+    inbound = []
+    for rule in raw.get("inbound", []):
+        expect_keys(rule, ["port", "protocol", "from"], "inbound rule")
+        protocol = rule.get("protocol", "tcp")
+        if protocol not in ("tcp", "udp"):
+            raise Problem(f"invalid protocol {protocol!r}")
+        sources = rule.get("from")
+        if not isinstance(sources, list) or not sources:
+            raise Problem(f"inbound port {rule.get('port')} needs a \"from\" list. Use [\"any\"] to allow everyone")
+        networks = []
+        for source in sources:
+            for item in SOURCES.get(source, [source]):
+                try:
+                    networks.append(ipaddress.ip_network(item))
+                except ValueError as error:
+                    raise Problem(f"invalid address: {error}") from None
+        inbound.append({"ports": parse_port(rule.get("port")), "protocol": protocol, "from": networks})
+
+    interfaces = raw.get("trusted_interfaces", [])
+    for interface in interfaces:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}\*?", interface):
+            raise Problem(f"invalid interface {interface!r}")
+    outbound = raw.get("outbound_tcp_ports")
+    ssh = raw.get("ssh", {})
+    expect_keys(ssh, ["harden", "allow_tunnels", "two_factor"], "ssh")
+    for value in [*ssh.values(), raw.get("metadata_containers", False)]:
+        if not isinstance(value, bool):
+            raise Problem("ssh settings and metadata_containers must be true or false")
+    return {
+        "inbound": inbound,
+        "interfaces": interfaces,
+        "metadata_users": raw.get("metadata_users", []),
+        "metadata_containers": raw.get("metadata_containers", False),
+        "outbound": None if outbound is None else [parse_port(port) for port in outbound],
+        "ssh_harden": ssh.get("harden", True),
+        "ssh_tunnels": ssh.get("allow_tunnels", False),
+        "ssh_two_factor": ssh.get("two_factor", False),
+    }
+
+
+def load_config(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return parse_config(json.load(handle))
+    except FileNotFoundError:
+        raise Problem(f"{path} does not exist. Copy server.example.json there first") from None
+    except json.JSONDecodeError as error:
+        raise Problem(f"{path} is not valid JSON: {error}") from None
+
+
+# --- Firewall ----------------------------------------------------------------
+
+
+def ports_text(ports):
+    return str(ports[0]) if ports[0] == ports[1] else f"{ports[0]}-{ports[1]}"
+
+
+def metadata_uids(names):
+    uids = {0}
+    for name in names:
+        try:
+            uids.add(pwd.getpwnam(name).pw_uid)
+        except KeyError:
+            raise Problem(f"metadata_users: no user named {name!r}") from None
+    # AWS runs this one to look up temporary SSH keys.
+    try:
+        uids.add(pwd.getpwnam("ec2-instance-connect").pw_uid)
+    except KeyError:
+        pass
+    return sorted(uids)
+
+
+def firewall_text(config, uids):
+    """Runs before Docker's port forwarding, because ordinary input rules never see published container ports."""
+    trusted = "\n".join(f'    iifname "{name}" accept' for name in ["lo", *CONTAINER_INTERFACES, *config["interfaces"]])
+    allowed = []
+    for rule in config["inbound"]:
+        for version, word in ((4, "ip"), (6, "ip6")):
+            networks = ipaddress.collapse_addresses(n for n in rule["from"] if n.version == version)
+            listed = ", ".join(str(n) for n in networks)
+            if listed:
+                allowed.append(f"    {word} saddr {{ {listed} }} {rule['protocol']} dport {ports_text(rule['ports'])} accept")
+    owners = ", ".join(map(str, uids))
+
+    outbound = forwarded = ""
+    if config["outbound"] is not None:
+        ports = ", ".join(ports_text(p) for p in config["outbound"])
+        local = "".join(f'    oifname "{name}" accept\n' for name in ["lo", *CONTAINER_INTERFACES, *config["interfaces"]])
+        accept = f"    tcp dport {{ {ports} }} accept\n" if ports else ""
+        limit = f"{local}    ct state established,related accept\n    tcp dport 53 accept\n{accept}    meta l4proto tcp counter reject\n"
+        # Root's own agents still need the metadata service over plain HTTP.
+        outbound = f"    ip daddr {METADATA_V4} accept\n    ip6 daddr {METADATA_V6} accept\n{limit}"
+        forwarded = limit
+        if config["metadata_containers"]:
+            forwarded = f"    ip daddr {METADATA_V4} accept\n    ip6 daddr {METADATA_V6} accept\n{limit}"
+    if not config["metadata_containers"]:
+        forwarded = (
+            f"    ip daddr {METADATA_V4} tcp dport != 53 counter reject\n"
+            f"    ip6 daddr {METADATA_V6} tcp dport != 53 counter reject\n{forwarded}"
+        )
+
+    # The first two lines make loading replace the old table in one step.
+    return f"""# Written by atrwall-server. Change {CONFIG} instead.
+table inet atrwall
+delete table inet atrwall
+table inet atrwall {{
+  chain inbound {{
+    type filter hook prerouting priority -150; policy accept;
+{trusted}
+    ct state established,related accept
+    icmp type {{ echo-request, destination-unreachable, time-exceeded }} accept
+    icmpv6 type {{ echo-request, destination-unreachable, packet-too-big, time-exceeded, parameter-problem, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-query }} accept
+    ip6 saddr fe80::/10 udp dport 546 accept
+{chr(10).join(allowed)}
+    counter drop
+  }}
+  chain outbound {{
+    type filter hook output priority 0; policy accept;
+    ip daddr {METADATA_V4} tcp dport != 53 meta skuid != {{ {owners} }} counter reject
+    ip6 daddr {METADATA_V6} tcp dport != 53 meta skuid != {{ {owners} }} counter reject
+{outbound}  }}
+  chain forwarded {{
+    type filter hook forward priority -1; policy accept;
+{forwarded}  }}
+}}
+"""
+
+
+def is_allowed(config, port, address, protocol="tcp"):
+    ip = ipaddress.ip_address(address.split("%")[0])
+    ip = getattr(ip, "ipv4_mapped", None) or ip
+    return ip.is_loopback or any(
+        rule["protocol"] == protocol and rule["ports"][0] <= port <= rule["ports"][1] and any(ip in network for network in rule["from"])
+        for rule in config["inbound"]
+    )
+
+
+# --- SSH and system facts ----------------------------------------------------
+
+
+def ssh_text(config):
+    lines = ["PermitRootLogin no", "PasswordAuthentication no", "MaxAuthTries 4", "X11Forwarding no", "AllowAgentForwarding no"]
+    if not config["ssh_two_factor"]:
+        lines.append("KbdInteractiveAuthentication no")
+    if not config["ssh_tunnels"]:
+        lines.append("AllowTcpForwarding no")
+    return "# Written by atrwall-server\n" + "\n".join(lines) + "\n"
+
+
+def sshd_settings():
+    """Effective settings, or None when there is no SSH server."""
+    if not shutil.which("sshd"):
+        return None
+    settings = {}
+    for line in run("sshd", "-T").stdout.splitlines():
+        name, _, value = line.partition(" ")
+        settings.setdefault(name, []).append(value)
+    return settings
+
+
+def people_with_keys():
+    """Non-root users who could still log in with an SSH key."""
+    found = []
+    for user in pwd.getpwall():
+        if user.pw_uid == 0 or user.pw_shell.endswith(("nologin", "false")):
+            continue
+        try:
+            with open(os.path.join(user.pw_dir, ".ssh", "authorized_keys"), encoding="utf-8", errors="replace") as handle:
+                if any(line.strip() and not line.lstrip().startswith("#") for line in handle):
+                    found.append(user.pw_name)
+        except OSError:
+            pass
+    return found
+
+
+def split_address(text):
+    address, _, port = text.rpartition(":")
+    return address.strip("[]").split("%")[0], int(port)
+
+
+def listening():
+    """[(protocol, port, program)] for services that other machines could reach."""
+    services = set()
+    for protocol, flag in (("tcp", "-ltnpH"), ("udp", "-lunpH")):
+        for line in run("ss", flag).stdout.splitlines():
+            fields = line.split()
+            address, port = split_address(fields[3])
+            if address != "*" and ipaddress.ip_address(address).is_loopback:
+                continue
+            program = re.search(r'"([^"]+)"', line)
+            services.add((protocol, port, program[1] if program else "unknown"))
+    return sorted(services)
+
+
+def ssh_peers(ports):
+    peers = set()
+    for line in run("ss", "-tnH", "state", "established").stdout.splitlines():
+        local, peer = line.split()[2:4]
+        if split_address(local)[1] in ports:
+            peers.add(split_address(peer)[0])
+    return peers
+
+
+def lockout_risks(config):
+    risks = []
+    settings = sshd_settings()
+    if settings:
+        ports = [int(port) for port in settings.get("port", ["22"])]
+        for peer in sorted(ssh_peers(ports)):
+            if not any(is_allowed(config, port, peer) for port in ports):
+                risks.append(f"You are connected over SSH from {peer}, which the new firewall would block")
+        by_command = settings.get("authorizedkeyscommand", ["none"])[0] != "none"
+        if config["ssh_harden"] and not by_command and not people_with_keys():
+            risks.append("No non-root user has an SSH key, so nobody could log in over SSH")
+    if run("systemctl", "is-active", "kubelet", check=False).stdout.strip() == "active":
+        risks.append("This is a Kubernetes node, which this tool does not support")
+    return risks
+
+
+# --- Apply, confirm, undo ----------------------------------------------------
+
+
+def read(path):
+    try:
+        with open(path, encoding="utf-8") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        return None
+
+
+def write(path, content, mode=0o600):
+    """Replace in one step, so a crash cannot leave half a file. None deletes it."""
+    if content is None:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    temporary = path + ".new"
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        os.fchmod(handle.fileno(), mode)
+        handle.write(content)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, path)
+
+
+def load_state():
+    return json.loads(read(STATE) or "{}")
+
+
+def save_state(state):
+    write(STATE, json.dumps(state) if state else None)
+
+
+def current_sysctls():
+    values = {}
+    for name in SYSCTLS:
+        value = read("/proc/sys/" + name.replace(".", "/"))
+        if value is not None:
+            values[name] = value.strip()
+    return values
+
+
+def set_sysctls(values):
+    for name, value in values.items():
+        # Some kernels refuse single settings. That must not stop the rest.
+        run("sysctl", "-qw", f"{name}={value}", check=False)
+
+
+def reload_ssh():
+    for unit in ("ssh.service", "sshd.service"):
+        run("systemctl", "try-reload-or-restart", unit, check=False)
+
+
+def load_firewall():
+    if os.path.exists(FIREWALL):
+        run("nft", "-f", FIREWALL)
+    else:
+        run("nft", "delete", "table", "inet", "atrwall", check=False)
+
+
+def stop_timer():
+    for kind in ("timer", "service"):
+        run("systemctl", "stop", f"{TIMER}.{kind}", check=False)
+        run("systemctl", "reset-failed", f"{TIMER}.{kind}", check=False)
+
+
+def restore(files, sysctls, booting=False):
+    """Put back earlier files and settings. Tries every step even if one fails."""
+    problems = []
+    for path in (FIREWALL, SSHD, SYSCTL):
+        write(path, files.get(path), 0o644 if path == SYSCTL else 0o600)
+    steps = [load_firewall, lambda: set_sysctls(sysctls)]
+    if not booting:  # SSH starts after this unit, so waiting for it here would never end.
+        steps.append(reload_ssh)
+    for step in steps:
+        try:
+            step()
+        except Problem as problem:
+            problems.append(str(problem))
+    if problems:
+        raise Problem("; ".join(problems))
+
+
+def rollback(booting=False):
+    """Return to the last confirmed settings, or to none."""
+    state = load_state()
+    if state.get("status") != "pending":
+        return False
+    previous = state["previous"]
+    restore(previous, SYSCTLS if previous else state["original_sysctls"], booting)
+    if previous:
+        save_state({"status": "confirmed", "original_sysctls": state["original_sysctls"]})
+    else:
+        save_state(None)
+        run("systemctl", "--no-reload", "disable", "atrwall-server.service", check=False)
+    return True
+
+
+def new_files(config):
+    return {
+        FIREWALL: firewall_text(config, metadata_uids(config["metadata_users"])),
+        SSHD: ssh_text(config) if config["ssh_harden"] and shutil.which("sshd") else None,
+        SYSCTL: "# Written by atrwall-server\n" + "".join(f"{k} = {v}\n" for k, v in SYSCTLS.items()),
+    }
+
+
+def apply(config, minutes, force):
+    risks = lockout_risks(config)
+    if risks and not force:
+        raise Problem("stopped to avoid locking you out:\n  - " + "\n  - ".join(risks) + "\nFix this, or use --force if you have another way in")
+    state = load_state()
+    if state.get("status") == "pending":
+        raise Problem("earlier changes are waiting. Run confirm or undo first")
+    files = new_files(config)
+    run("nft", "-c", "-f", "-", stdin=files[FIREWALL])
+
+    previous = {path: read(path) for path in files} if state else {}
+    save_state({"status": "pending", "previous": previous, "original_sysctls": state.get("original_sysctls") or current_sysctls()})
+    try:
+        if os.path.realpath(__file__) != INSTALLED:
+            write(INSTALLED, read(os.path.realpath(__file__)), 0o755)
+        write(UNIT, UNIT_TEXT, 0o644)
+        run("systemctl", "daemon-reload")
+        run("systemctl", "enable", "atrwall-server.service")
+        # The way back is ready before anything changes. A reboot also goes back.
+        stop_timer()
+        run("systemd-run", f"--unit={TIMER}", f"--on-active={minutes}min", "--timer-property=AccuracySec=1s", INSTALLED, "rollback")
+
+        for path, content in files.items():
+            write(path, content, 0o644 if path == SYSCTL else 0o600)
+        if files[SSHD]:
+            run("sshd", "-t")
+            settings = sshd_settings()
+            for name in ("permitrootlogin", "passwordauthentication"):
+                if settings.get(name) != ["no"]:
+                    raise Problem(f"SSH ignores {SSHD}. Add \"Include /etc/ssh/sshd_config.d/*.conf\" at the top of /etc/ssh/sshd_config")
+        load_firewall()
+        reload_ssh()
+        set_sysctls(SYSCTLS)
+    except BaseException:
+        rollback()
+        stop_timer()
+        raise
+
+
+def confirm():
+    state = load_state()
+    if state.get("status") != "pending":
+        raise Problem("nothing is waiting. The changes may already have been undone")
+    stop_timer()
+    save_state({"status": "confirmed", "original_sysctls": state["original_sysctls"]})
+
+
+def undo():
+    state = load_state()
+    if not state:
+        raise Problem("nothing to undo")
+    stop_timer()
+    restore({}, state["original_sysctls"])
+    run("systemctl", "disable", "atrwall-server.service", check=False)
+    write(UNIT, None)
+    run("systemctl", "daemon-reload", check=False)
+    save_state(None)
+
+
+# --- Reports -----------------------------------------------------------------
+
+
+def metadata_without_token():
+    """True when AWS still answers the old, tokenless requests that SSRF attacks use."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(f"http://{METADATA_V4}/latest/meta-data/", timeout=1) as response:
+            return response.status == 200
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def checks():
+    results = []
+
+    def add(name, severity, good, bad, fix):
+        results.append({"check": name, "ok": not bad, "severity": severity, "detail": bad or good, "fix": fix if bad else ""})
+
+    table = run("nft", "list", "table", "inet", "atrwall", check=False) if shutil.which("nft") else None
+    protected = table is not None and table.returncode == 0
+    status = load_state().get("status")
+    add("firewall", "high", "active", "" if protected else "not active", "Run plan, then apply")
+    add("confirmed", "medium", "yes" if status == "confirmed" else "not applied yet",
+        "changes are waiting and will be undone" if status == "pending" else "", "Run confirm")
+
+    exposed = [f"{program} ({protocol} {port})" for protocol, port, program in listening()]
+    add("listening services", "medium", "blocked unless listed in inbound" if protected else "none",
+        "" if protected or not exposed else "reachable from other machines: " + ", ".join(exposed), "Bind to 127.0.0.1, or apply the firewall")
+
+    settings = sshd_settings()
+    if settings:
+        password = settings.get("passwordauthentication") != ["no"]
+        add("ssh passwords", "high", "refused", "accepted" if password else "", "Use keys, Session Manager or IAP")
+        root = settings.get("permitrootlogin", ["yes"])[0]
+        add("ssh root login", "medium", "refused", f"allowed ({root})" if root != "no" else "", "Log in as yourself and use sudo")
+
+    add("cloud metadata", "high", "needs a token, or not on AWS",
+        "answers without a token, so a web bug can steal cloud credentials" if metadata_without_token() else "",
+        "aws ec2 modify-instance-metadata-options --instance-id <id> --http-tokens required")
+
+    try:
+        import grp
+        members = grp.getgrnam("docker").gr_mem
+    except KeyError:
+        members = []
+    add("docker group", "medium", "empty", f"these users are effectively root: {', '.join(members)}" if members else "", "Remove them, or use rootless containers")
+
+    automatic = read("/etc/apt/apt.conf.d/20auto-upgrades")
+    if os.path.exists("/usr/bin/apt-get"):
+        on = automatic is not None and re.search(r'Unattended-Upgrade\s+"[1-9]', automatic)
+        add("security updates", "medium", "automatic", "" if on else "not automatic", "apt install unattended-upgrades")
+    reboot = os.path.exists("/var/run/reboot-required")
+    add("reboot", "low", "not needed", "an installed update needs a reboot" if reboot else "", "Reboot at a quiet time")
+    return results
+
+
+def print_plan(config):
+    files = new_files(config)
+    run("nft", "-c", "-f", "-", stdin=files[FIREWALL])
+    print("Allowed in:")
+    for rule in config["inbound"] or []:
+        print(f"  {rule['protocol']} {ports_text(rule['ports'])} from {', '.join(map(str, rule['from']))}")
+    if not config["inbound"]:
+        print("  nothing (outbound connections, Session Manager and Cloudflare Tunnel still work)")
+    blocked = [
+        f"{program} ({protocol} {port})" for protocol, port, program in listening()
+        if not any(r["protocol"] == protocol and r["ports"][0] <= port <= r["ports"][1] for r in config["inbound"])
+        and (protocol, port) not in (("udp", 68), ("udp", 546))
+    ]
+    if blocked:
+        print("Will no longer be reachable from other machines:\n  " + "\n  ".join(blocked))
+    print(f"Cloud credentials: only root{''.join(', ' + u for u in config['metadata_users'])} can request them"
+          f"{', and containers can too' if config['metadata_containers'] else '; containers cannot'}")
+    if config["outbound"] is not None:
+        print(f"Outbound TCP: only ports 53, {', '.join(map(ports_text, config['outbound']))}")
+    if files[SSHD]:
+        print("SSH: " + ", ".join(line for line in files[SSHD].splitlines()[1:]))
+    print(f"Kernel: {len(SYSCTLS)} settings")
+    risks = lockout_risks(config)
+    if risks:
+        print("LOCKOUT RISK:\n  - " + "\n  - ".join(risks))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+    check_command = commands.add_parser("check")
+    check_command.add_argument("--json", action="store_true")
+    for name in ("plan", "apply"):
+        command = commands.add_parser(name)
+        command.add_argument("--config", default=CONFIG)
+        if name == "apply":
+            command.add_argument("--minutes", type=int, default=5, choices=range(1, 61), metavar="1-60")
+            command.add_argument("--force", action="store_true", help="ignore lockout warnings")
+    for name in ("confirm", "undo", "rollback", "boot"):
+        commands.add_parser(name)
+    args = parser.parse_args()
+
+    if os.geteuid() != 0:
+        raise Problem("run this with sudo")
+    os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    if args.command == "check":
+        results = checks()
+        if args.json:
+            print(json.dumps(results, indent=2))
+        else:
+            for item in results:
+                print(f"{'OK  ' if item['ok'] else item['severity'].upper():6} {item['check']}: {item['detail']}")
+                if item["fix"]:
+                    print(f"       Fix: {item['fix']}")
+        return 0 if all(item["ok"] for item in results) else 1
+    if not shutil.which("nft"):
+        raise Problem("nftables is not installed. Run: apt install nftables")
+    if args.command == "plan":
+        print_plan(load_config(args.config))
+    elif args.command == "apply":
+        apply(load_config(args.config), args.minutes, args.force)
+        print(f"Applied. Keep this session open, and log in again from a NEW one.\nIf that works, run: sudo atrwall-server confirm\nOtherwise everything is undone in {args.minutes} min.")
+    elif args.command == "confirm":
+        confirm()
+        print("Confirmed. These settings now survive a reboot.")
+    elif args.command == "undo":
+        undo()
+        print("Removed.")
+    elif args.command == "rollback":
+        print("Rolled back." if rollback() else "Nothing to roll back.")
+    elif args.command == "boot" and not rollback(booting=True):
+        load_firewall()
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Problem as problem:
+        print(f"atrwall-server: {problem}", file=sys.stderr)
+        sys.exit(2)
