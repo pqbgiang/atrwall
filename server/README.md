@@ -38,7 +38,7 @@ Keep that session open and log in again from a new one. If it works:
 sudo atrwall-server confirm
 ```
 
-**You cannot stay locked out by accident.** `apply` refuses if it would cut off your current SSH session or if nobody has a key. Without `confirm`, a timer or a reboot brings the earlier settings back. `sudo atrwall-server undo` removes everything.
+**Built to avoid lockouts.** `apply` refuses if it would cut off your current SSH session or if nobody has a key. Without `confirm`, a timer or a reboot brings the earlier settings back. `sudo atrwall-server undo` removes everything. Never confirm before a new login has worked.
 
 Try it on a test server first, and take a snapshot before using it in production.
 
