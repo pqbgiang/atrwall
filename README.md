@@ -7,6 +7,8 @@ GitHub Actions ─► Prowler ─► trim ─► Worker ─► D1 ─► your da
    (read-only, no stored cloud keys)
 ```
 
+Also in this repository: [`@atrwall/guard`](packages/guard), a library that protects your own apps from the inside.
+
 ## Finding statuses
 
 | Status | Meaning |
@@ -95,3 +97,7 @@ To update Prowler, edit `scripts/requirements.in`, then run:
 ```sh
 uv pip compile --python-version 3.12 --python-platform linux --generate-hashes scripts/requirements.in -o scripts/requirements.txt
 ```
+
+## License
+
+Apache 2.0. Prowler is a separate project under its own Apache 2.0 license.
