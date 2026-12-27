@@ -1,24 +1,22 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { deleteOldEvents, eventSummary, importEvents, listEvents } from "./events.js";
+import { bearer, HttpError, json, readBody, sameToken } from "./http.js";
 
 interface Env {
   DB: D1Database;
   /** Comma-separated workflow_ref values that may import. */
   ALLOWED_WORKFLOWS: string;
   READ_TOKEN?: string;
+  /** JSON object of app name to token, for apps that send guard events. */
+  EVENT_TOKENS?: string;
+  EVENT_RETENTION_DAYS: string;
   /** Overridden only by tests. */
   OIDC_ISSUER?: string;
   OIDC_JWKS_URL?: string;
 }
 
-class HttpError extends Error {
-  constructor(readonly status: number, message: string) {
-    super(message);
-  }
-}
-
 const AUDIENCE = "atrwall";
 const GITHUB_ISSUER = "https://token.actions.githubusercontent.com";
-const MAX_BODY_BYTES = 2_000_000;
 const SEVERITIES = ["critical", "high", "medium", "low", "informational"];
 const STATUSES = ["open", "muted", "fixed", "stale"];
 const FINDING_TEXT_FIELDS = [
@@ -26,19 +24,6 @@ const FINDING_TEXT_FIELDS = [
 ];
 
 let jwks: ReturnType<typeof createRemoteJWKSet> | undefined;
-
-function json(body: unknown, status = 200): Response {
-  return Response.json(body, {
-    status,
-    headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
-  });
-}
-
-function bearer(request: Request): string {
-  const match = /^Bearer (\S+)$/.exec(request.headers.get("Authorization") ?? "");
-  if (!match) throw new HttpError(401, "missing bearer token");
-  return match[1]!;
-}
 
 /** Accept only a GitHub-signed token from an allowed workflow on an allowed branch. */
 async function verifyWorkflow(request: Request, env: Env): Promise<{ source: string; run: string }> {
@@ -60,25 +45,7 @@ async function verifyWorkflow(request: Request, env: Env): Promise<{ source: str
 
 async function verifyReader(request: Request, env: Env): Promise<void> {
   if (!env.READ_TOKEN) throw new HttpError(503, "READ_TOKEN is not configured");
-  const encoder = new TextEncoder();
-  const [given, expected] = await Promise.all(
-    [bearer(request), env.READ_TOKEN].map((s) => crypto.subtle.digest("SHA-256", encoder.encode(s))),
-  );
-  if (!crypto.subtle.timingSafeEqual(given!, expected!)) throw new HttpError(401, "invalid token");
-}
-
-async function readBody(request: Request): Promise<Record<string, unknown>> {
-  if (Number(request.headers.get("Content-Length") ?? 0) > MAX_BODY_BYTES) throw new HttpError(413, "body too large");
-  const raw = await request.arrayBuffer();
-  if (raw.byteLength > MAX_BODY_BYTES) throw new HttpError(413, "body too large");
-  let body: unknown;
-  try {
-    body = JSON.parse(new TextDecoder().decode(raw));
-  } catch {
-    throw new HttpError(400, "invalid JSON");
-  }
-  if (typeof body !== "object" || body === null || Array.isArray(body)) throw new HttpError(400, "expected an object");
-  return body as Record<string, unknown>;
+  if (!(await sameToken(bearer(request), env.READ_TOKEN))) throw new HttpError(401, "invalid token");
 }
 
 function name(value: unknown, field: string): string {
@@ -222,6 +189,14 @@ export default {
         case "GET /v1/summary":
           await verifyReader(request, env);
           return await summary(env);
+        case "POST /v1/events":
+          return await importEvents(request, env);
+        case "GET /v1/events":
+          await verifyReader(request, env);
+          return await listEvents(url, env);
+        case "GET /v1/events/summary":
+          await verifyReader(request, env);
+          return await eventSummary(url, env);
         default:
           return json({ error: "not found" }, 404);
       }
@@ -230,5 +205,9 @@ export default {
       console.error(error);
       return json({ error: "internal error" }, 500);
     }
+  },
+
+  async scheduled(_controller, env): Promise<void> {
+    await deleteOldEvents(env);
   },
 } satisfies ExportedHandler<Env>;

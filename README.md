@@ -76,6 +76,20 @@ Send `Authorization: Bearer <READ_TOKEN>` from your server, never from a browser
 - `GET /v1/summary`: counts by account, status and severity, plus recent scans
 - `GET /v1/findings?status=open&severity=high&provider=aws&account=&limit=50&offset=0`
 
+## Guard events
+
+Apps that use [`@atrwall/guard`](packages/guard) can send their events here.
+
+1. Add a Worker secret named `EVENT_TOKENS`: a JSON object with one random token of 32 or more characters per app, such as `{"shop":"..."}`. Create one with `openssl rand -hex 32`.
+2. Give each app its own token. It can only add events for that app, and cannot read anything.
+
+Read them with the `READ_TOKEN`:
+
+- `GET /v1/events/summary?hours=24`: totals by app, rule and action
+- `GET /v1/events?hours=24&app=shop&rule=access&action=block&limit=50&offset=0`
+
+Events are grouped by hour and contain IP addresses and user IDs. They are deleted after 30 days, which `EVENT_RETENTION_DAYS` in `wrangler.jsonc` changes. Each app keeps full details for about 2,000 different events an hour. After that, only the counts are kept.
+
 ## Security
 
 - Imports need a token signed by GitHub for the exact workflow and branch in `ALLOWED_WORKFLOWS`. There is no import password to leak.

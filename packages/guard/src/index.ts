@@ -6,6 +6,8 @@ import type { Context, GuardEvent, GuardOptions, Identity, Limit, Mode, Rule, To
 
 export { cloudflareIp, forwardedIp } from "./ip.js";
 export { MemoryStore } from "./memory.js";
+export { RedisStore, type RedisStoreOptions } from "./redis.js";
+export { createReporter, type ReporterOptions } from "./reporter.js";
 export { GuardError } from "./types.js";
 export type * from "./types.js";
 

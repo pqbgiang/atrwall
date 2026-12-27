@@ -3,19 +3,40 @@
   "version": "0.1.0",
   "description": "Request, outbound and AI tool guard for apps that use web-standard Request and Response",
   "license": "Apache-2.0",
-  "repository": { "type": "git", "url": "git+https://github.com/pqbgiang/atrwall.git", "directory": "packages/guard" },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/pqbgiang/atrwall.git",
+    "directory": "packages/guard"
+  },
   "type": "module",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "sideEffects": false,
-  "files": ["dist"],
+  "files": [
+    "dist"
+  ],
   "exports": {
-    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
-    "./cloudflare": { "types": "./dist/cloudflare.d.ts", "default": "./dist/cloudflare.js" },
-    "./next": { "types": "./dist/next.d.ts", "default": "./dist/next.js" }
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./cloudflare": {
+      "types": "./dist/cloudflare.d.ts",
+      "default": "./dist/cloudflare.js"
+    },
+    "./next": {
+      "types": "./dist/next.d.ts",
+      "default": "./dist/next.js"
+    }
   },
   "scripts": {
     "build": "tsc",
     "test": "tsc && node --test test/*.test.mjs",
     "prepack": "tsc"
+  },
+  "devDependencies": {
+    "ioredis": "6.2.0",
+    "redis": "6.4.0"
   }
 }

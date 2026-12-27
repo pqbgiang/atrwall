@@ -28,6 +28,8 @@ mode: "log",
 modes: { outbound: "block", tool: "block" },
 ```
 
+[ROLLOUT.md](ROLLOUT.md) is a step-by-step plan for an existing app.
+
 ## Cloudflare Workers
 
 ```ts
@@ -81,7 +83,14 @@ clientIp: forwardedIp(1), // AWS load balancer. Use 2 for a Google Cloud externa
 store: new MemoryStore(),
 ```
 
-`MemoryStore` counts per process. With several servers, implement the three-method `Store` interface on a shared database such as Redis. Accept traffic only from the load balancer, or callers can forge their address.
+`MemoryStore` counts per process. With several servers, share the counts through Redis, using the client you already have:
+
+```ts
+store: new RedisStore((script, key, args) => redis.eval(script, 1, key, ...args)), // ioredis
+store: new RedisStore((script, key, args) => redis.eval(script, { keys: [key], arguments: args })), // node-redis
+```
+
+If Redis does not answer within 500 ms, it counts as down. Accept traffic only from the load balancer, or callers can forge their address.
 
 ## Next.js
 
@@ -105,6 +114,17 @@ await guard.tool({ agent: "support", tool: "refund", args, identity }, (args) =>
 ```
 
 Set `agent` in your own code, never from the model's output. Use the `args` passed to your function, because those are the ones that were approved. A refused call throws `GuardError`.
+
+## Send events to atrwall
+
+```ts
+// Outside the handler, so equal events can be grouped
+const onEvent = createReporter({ url: "https://atrwall.example.com", token: EVENT_TOKEN });
+```
+
+Equal events are grouped for 5 seconds and sent once with a count, so an attack costs a few requests. If atrwall is down, events are dropped and your app carries on. On Workers, events from `guard.fetch` and `guard.tool` can be lost when no request rule has reported at about the same time, because nothing keeps the Worker alive to send them.
+
+On Workers, secrets are available at the top level through `import { env } from "cloudflare:workers"`.
 
 ## Good to know
 
