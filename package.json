@@ -1,0 +1,20 @@
+{
+  "name": "atrwall",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs && python3 -m unittest discover -s test -p '*_test.py'",
+    "deploy": "wrangler deploy"
+  },
+  "dependencies": {
+    "jose": "6.3.1"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261223.1",
+    "esbuild": "0.28.2",
+    "miniflare": "5.20261217.1",
+    "typescript": "7.1.2",
+    "wrangler": "4.177.0"
+  }
+}

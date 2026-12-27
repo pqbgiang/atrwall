@@ -1,0 +1,97 @@
+# atrwall
+
+Runs [Prowler](https://github.com/prowler-cloud/prowler) against AWS and Google Cloud, and keeps the results in a Cloudflare Worker that a dashboard can read.
+
+```
+GitHub Actions ─► Prowler ─► trim ─► Worker ─► D1 ─► your dashboard
+   (read-only, no stored cloud keys)
+```
+
+## Finding statuses
+
+| Status | Meaning |
+|---|---|
+| `open` | The check failed in the last scan |
+| `muted` | Failed, but muted in Prowler |
+| `fixed` | The same check now **passes** on the same resource |
+| `stale` | Not reported last time: the resource was deleted, or Prowler could not read it |
+
+`stale` is separate from `fixed` so that a lost permission never looks like a repair.
+
+## Setup
+
+### 1. Cloudflare
+
+1. Create a D1 database named `atrwall` and copy its ID.
+2. Create an API token that can edit Workers Scripts and D1.
+3. In GitHub, under **Settings > Secrets and variables > Actions**, add:
+   - Secrets: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`
+   - Variable: `D1_DATABASE_ID`
+4. Run the **Deploy** workflow.
+5. In the Worker's settings, add a secret named `READ_TOKEN` with a long random value.
+6. Add the GitHub variable `ATRWALL_URL`, such as `https://atrwall.<subdomain>.workers.dev`.
+
+### 2. AWS
+
+1. In IAM, add an OpenID Connect provider: URL `https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com`.
+2. Create a role with the AWS managed policies `SecurityAudit` and `ViewOnlyAccess`, and this trust policy:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": { "Federated": "arn:aws:iam::ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com" },
+    "Action": "sts:AssumeRoleWithWebIdentity",
+    "Condition": { "StringEquals": {
+      "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+      "token.actions.githubusercontent.com:sub": "repo:pqbgiang@OWNER_ID/atrwall@REPO_ID:ref:refs/heads/main"
+    } }
+  }]
+}
+```
+
+`OWNER_ID` is `id` at `https://api.github.com/users/pqbgiang`. For the exact `sub` prefix, run `gh api repos/pqbgiang/atrwall/actions/oidc/customization/sub`. Repositories created before 15 July 2026 use the older form without IDs.
+
+3. Add the secret `AWS_ROLE_ARN` and the variable `AWS_ENABLED` = `true`. `AWS_REGION` is optional and defaults to `ap-southeast-1`. All enabled regions are scanned either way.
+
+A scan must finish within the role's one-hour session. For a longer one, raise the role's maximum session and `role-duration-seconds`.
+
+### 3. Google Cloud
+
+1. Create a service account with the roles `Viewer` and `Service Usage Consumer`.
+2. Create a Workload Identity Federation provider for GitHub, with this attribute condition:
+   `assertion.repository_id == 'REPO_ID' && assertion.ref == 'refs/heads/main'`
+3. Let that identity impersonate the service account (`Workload Identity User`).
+4. Add the secrets `GCP_WORKLOAD_IDENTITY_PROVIDER`, `GCP_SERVICE_ACCOUNT` and `GCP_PROJECT_ID`, and the variable `GCP_ENABLED` = `true`.
+
+Then run the **Prowler scan** workflow. It also runs every night at 02:17 Vietnam time.
+
+## Reading results
+
+Send `Authorization: Bearer <READ_TOKEN>` from your server, never from a browser.
+
+- `GET /v1/summary`: counts by account, status and severity, plus recent scans
+- `GET /v1/findings?status=open&severity=high&provider=aws&account=&limit=50&offset=0`
+
+## Security
+
+- Imports need a token signed by GitHub for the exact workflow and branch in `ALLOWED_WORKFLOWS`. There is no import password to leak.
+- Raw resource data stays in the runner. Findings are never written to logs or artifacts.
+- Prowler and its dependencies are pinned by hash, and Actions by commit.
+- Protect the `main` branch: anyone who can push to it can use the cloud roles.
+- Before production, move from `workers.dev` to a custom domain (see `wrangler.jsonc`).
+
+## Development
+
+```sh
+npm ci
+npm run typecheck && npm test
+python3 scripts/import_prowler.py --dry-run path/to/report.ocsf.json
+```
+
+To update Prowler, edit `scripts/requirements.in`, then run:
+
+```sh
+uv pip compile --python-version 3.12 --python-platform linux --generate-hashes scripts/requirements.in -o scripts/requirements.txt
+```

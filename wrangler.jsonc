@@ -1,0 +1,19 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "atrwall",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  // Fine for the pilot. For production, set workers_dev to false and add a
+  // custom domain, so your zone's WAF and rate limits apply:
+  // "routes": [{ "pattern": "atrwall.example.com", "custom_domain": true }],
+  "workers_dev": true,
+  "preview_urls": false,
+  "observability": { "enabled": true },
+  "vars": {
+    "ALLOWED_WORKFLOWS": "pqbgiang/atrwall/.github/workflows/prowler-scan.yml@refs/heads/main"
+  },
+  "d1_databases": [
+    // The deploy workflow replaces this ID with the D1_DATABASE_ID variable.
+    { "binding": "DB", "database_name": "atrwall", "database_id": "00000000-0000-0000-0000-000000000000" }
+  ]
+}

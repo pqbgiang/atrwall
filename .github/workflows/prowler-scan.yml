@@ -1,0 +1,81 @@
+name: Prowler scan
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 19 * * *" # 02:17 in Vietnam
+
+permissions: {}
+
+concurrency:
+  group: prowler-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    # Findings must never reach the logs or artifacts: both are public in a public repo.
+    name: ${{ matrix.provider }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        provider: [aws, gcp]
+    env:
+      ENABLED: ${{ (matrix.provider == 'aws' && vars.AWS_ENABLED == 'true') || (matrix.provider == 'gcp' && vars.GCP_ENABLED == 'true') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.ENABLED == 'true'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: env.ENABLED == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Install Prowler (version and hashes pinned)
+        if: env.ENABLED == 'true'
+        run: |
+          pip install --quiet --require-hashes -r scripts/requirements.txt
+
+      - name: Sign in to AWS
+        if: env.ENABLED == 'true' && matrix.provider == 'aws'
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'ap-southeast-1' }}
+          role-duration-seconds: 3600
+          mask-aws-account-id: true
+
+      - name: Sign in to Google Cloud
+        if: env.ENABLED == 'true' && matrix.provider == 'gcp'
+        uses: google-github-actions/auth@9f7340860df7cdfaba9f643d21e26ff0024a5e77 # v3.1.0
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Scan
+        if: env.ENABLED == 'true'
+        env:
+          PROVIDER: ${{ matrix.provider }}
+          GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+        run: |
+          args=()
+          if [ "$PROVIDER" = gcp ]; then args=(--project-id "$GCP_PROJECT_ID"); fi
+          if ! prowler "$PROVIDER" "${args[@]}" --output-formats json-ocsf \
+            --output-directory "$RUNNER_TEMP/prowler" --output-filename scan \
+            --ignore-exit-code-3 --only-logs --log-level CRITICAL > "$RUNNER_TEMP/prowler.log" 2>&1; then
+            echo "::error::Prowler failed. Output is hidden on purpose; run it locally to see why."
+            exit 1
+          fi
+
+      - name: Send results
+        if: env.ENABLED == 'true'
+        env:
+          ATRWALL_URL: ${{ vars.ATRWALL_URL }}
+        run: python scripts/import_prowler.py "$RUNNER_TEMP/prowler/scan.ocsf.json"
